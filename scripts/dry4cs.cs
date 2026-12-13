@@ -156,6 +156,15 @@ static string FormatOutput(IReadOnlyList<DuplicateCandidate> candidates, string 
     };
 }
 
+// Paths under the current directory are printed relative to it, others stay absolute.
+static string DisplayPath(string fullPath)
+{
+    var relative = Path.GetRelativePath(Directory.GetCurrentDirectory(), fullPath);
+    return relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar) || Path.IsPathRooted(relative)
+        ? fullPath
+        : relative;
+}
+
 static string FormatText(IReadOnlyList<DuplicateCandidate> candidates)
 {
     if (candidates.Count == 0)
@@ -167,8 +176,8 @@ static string FormatText(IReadOnlyList<DuplicateCandidate> candidates)
         if (i > 0) sb.AppendLine();
         var c = candidates[i];
         sb.AppendLine($"DUPLICATE score={c.Score:F2}");
-        sb.AppendLine($"  {c.Left.File}:{c.Left.StartLine}-{c.Left.EndLine}");
-        sb.Append($"  {c.Right.File}:{c.Right.StartLine}-{c.Right.EndLine}");
+        sb.AppendLine($"  {DisplayPath(c.Left.File)}:{c.Left.StartLine}-{c.Left.EndLine}");
+        sb.Append($"  {DisplayPath(c.Right.File)}:{c.Right.StartLine}-{c.Right.EndLine}");
     }
     return sb.ToString();
 }
@@ -180,8 +189,8 @@ static string FormatJson(IReadOnlyList<DuplicateCandidate> candidates)
         candidates = candidates.Select(c => new
         {
             score = c.Score,
-            left = new { file = c.Left.File, start_line = c.Left.StartLine, end_line = c.Left.EndLine },
-            right = new { file = c.Right.File, start_line = c.Right.StartLine, end_line = c.Right.EndLine },
+            left = new { file = DisplayPath(c.Left.File), start_line = c.Left.StartLine, end_line = c.Left.EndLine },
+            right = new { file = DisplayPath(c.Right.File), start_line = c.Right.StartLine, end_line = c.Right.EndLine },
             left_nodes = c.LeftNodes,
             right_nodes = c.RightNodes
         }).ToList()
@@ -252,7 +261,7 @@ static List<DuplicateCandidate> FindDuplicates(
             var first = entries[order[a]];
             var second = entries[order[b]];
 
-            if (first.Fingerprints.Length < threshold * second.Fingerprints.Length)
+            if (first.Fingerprints.Length < threshold * second.Fingerprints.Length - 1e-9)
                 break;
 
             if (changedFiles != null
@@ -353,14 +362,14 @@ static HashSet<string>? GetChangedFiles(IReadOnlyList<string> paths, string gitR
 
         // --relative keeps paths relative to dir, which avoids comparing a symlinked temp path
         // with the real path git reports for the repository root.
-        var (diffExit, diffOut, diffErr) = RunGit(dir, "diff", "--name-only", "--relative", "--no-ext-diff", mbOut.Trim());
+        var (diffExit, diffOut, diffErr) = RunGit(dir, "-c", "core.quotepath=false", "diff", "--name-only", "--relative", "--no-ext-diff", mbOut.Trim());
         if (diffExit != 0)
         {
             Console.Error.WriteLine($"git diff against '{gitRef}' failed: {diffErr.Trim()}");
             return null;
         }
 
-        var (lsExit, lsOut, lsErr) = RunGit(dir, "ls-files", "--others", "--exclude-standard");
+        var (lsExit, lsOut, lsErr) = RunGit(dir, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard");
         if (lsExit != 0)
         {
             Console.Error.WriteLine($"git ls-files failed: {lsErr.Trim()}");

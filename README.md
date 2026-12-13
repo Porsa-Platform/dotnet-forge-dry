@@ -133,6 +133,8 @@ dotnet scripts/dry4cs.cs -- src --affected-since origin/main
 dotnet scripts/dry4cs.cs -- src --affected-since origin/main --fail-on-duplicates
 ```
 
+Paths in the report (text and JSON) are relative to the current directory when the file is under it, and absolute otherwise.
+
 ### Excluding files
 
 `--exclude GLOB` can be given several times. Globs are matched case-insensitively against the path relative to the directory argument (or to the current directory for a file named directly), for example `**/Migrations/**` or `**/*.Tests/**`. Excluded files are left out of the search set entirely, so they are neither parsed nor used as a comparison partner.

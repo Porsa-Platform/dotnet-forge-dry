@@ -342,6 +342,78 @@ class K {
     finally { TryDeleteDir(dir); }
 });
 
+Run("a pair exactly at the threshold is reported", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "close.cs", """
+class K {
+    object P(List<int> a) {
+        var x = a.Where(o => o > 0).ToList();
+        var y = x.OrderBy(o => o).ToList();
+        return y;
+    }
+    object Q(List<int> b) {
+        var x = b.Where(o => o > 0).ToList();
+        var y = x.OrderBy(o => o).ToList();
+        var w = y.Select(o => o * 2).ToList();
+        var v = w.Where(o => o < 0).ToList();
+        return v;
+    }
+}
+""");
+        var (_, json) = RunScript("--json", "--threshold", "0.3", "--min-lines", "3", "--min-nodes", "10", dir);
+        var score = JsonDocument.Parse(json).RootElement.GetProperty("candidates")[0].GetProperty("score").GetDouble();
+        AssertEq(true, score < 1.0 && score > 0.3, $"unexpected score {score}");
+        var (exit, stdout) = RunScript("--threshold", score.ToString("R", System.Globalization.CultureInfo.InvariantCulture), "--min-lines", "3", "--min-nodes", "10", dir);
+        AssertExit(0, exit);
+        AssertContains("DUPLICATE", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--affected-since matches non-ASCII file names", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        Git(dir, "init", "-q", "-b", "main");
+        WriteCs(dir, "left.cs", DupA);
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "base");
+        WriteCs(dir, "r\u00e9sum\u00e9.cs", DupB);
+        var (exit, stdout) = RunScript([.. Loose, "--affected-since", "HEAD", dir]);
+        AssertExit(0, exit);
+        AssertContains("DUPLICATE", stdout);
+        AssertContains("r\u00e9sum\u00e9.cs", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("paths under the current directory are printed relative, others absolute", () =>
+{
+    var inside = Path.Combine(Directory.GetCurrentDirectory(), $"dry4cs-rel-{Guid.NewGuid():N}");
+    var outside = PrepDir();
+    try
+    {
+        Directory.CreateDirectory(inside);
+        foreach (var d in new[] { inside, outside })
+        {
+            WriteCs(d, "left.cs", DupA);
+            WriteCs(d, "right.cs", DupB);
+        }
+        var (_, text) = RunScript([.. Loose, inside]);
+        AssertContains($"  {Path.GetFileName(inside)}{Path.DirectorySeparatorChar}left.cs:", text);
+        var (_, json) = RunScript([.. Loose, "--json", inside]);
+        var file = JsonDocument.Parse(json).RootElement.GetProperty("candidates")[0].GetProperty("left").GetProperty("file").GetString()!;
+        AssertEq(false, Path.IsPathRooted(file));
+        var (_, abs) = RunScript([.. Loose, outside]);
+        AssertContains($"  {Path.GetFullPath(outside)}", abs);
+    }
+    finally { TryDeleteDir(inside); TryDeleteDir(outside); }
+});
+
 Console.WriteLine($"\nResult: {passed} passed, {failed} failed, {passed + failed} total");
 if (failed > 0) Environment.Exit(1);
 
