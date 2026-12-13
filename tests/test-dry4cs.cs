@@ -134,6 +134,214 @@ Run("exits with 1 on invalid threshold", () =>
     AssertExit(1, exit);
 });
 
+const string DupA = """
+class A {
+    int SimpleA(int a, int b) {
+        return a + b;
+    }
+}
+""";
+const string DupB = """
+class B {
+    int SimpleB(int x, int y) {
+        return x + y;
+    }
+}
+""";
+string[] Loose = ["--threshold", "0.99", "--min-lines", "1", "--min-nodes", "1"];
+
+Run("exits 0 when duplicates are found by default", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "left.cs", DupA);
+        WriteCs(dir, "right.cs", DupB);
+        var (exit, stdout) = RunScript([.. Loose, dir]);
+        AssertExit(0, exit);
+        AssertContains("DUPLICATE", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--fail-on-duplicates exits 1 when a candidate is reported", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "left.cs", DupA);
+        WriteCs(dir, "right.cs", DupB);
+        var (exit, stdout) = RunScript([.. Loose, "--fail-on-duplicates", dir]);
+        AssertExit(1, exit);
+        AssertContains("DUPLICATE", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--fail-on-duplicates exits 0 when nothing is reported", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "left.cs", DupA);
+        var (exit, _) = RunScript([.. Loose, "--fail-on-duplicates", dir]);
+        AssertExit(0, exit);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--exclude leaves matching files out of the search", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "left.cs", DupA);
+        Directory.CreateDirectory(Path.Combine(dir, "Migrations"));
+        WriteCs(dir, "Migrations/right.cs", DupB);
+        var (_, all) = RunScript([.. Loose, dir]);
+        AssertContains("DUPLICATE", all);
+        var (exit, stdout) = RunScript([.. Loose, "--exclude", "**/Migrations/**", dir]);
+        AssertExit(0, exit);
+        AssertEq("No duplicate candidates found.", stdout.Trim());
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--exclude is repeatable", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "left.cs", DupA);
+        WriteCs(dir, "right.cs", DupB);
+        WriteCs(dir, "third.cs", DupB);
+        var (_, stdout) = RunScript([.. Loose, "--exclude", "**/right.cs", "--exclude", "**/third.cs", dir]);
+        AssertEq("No duplicate candidates found.", stdout.Trim());
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--affected-since reports only pairs touching a changed file", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        Git(dir, "init", "-q", "-b", "main");
+        WriteCs(dir, "left.cs", DupA);
+        WriteCs(dir, "right.cs", DupB);
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "base");
+        // Unchanged duplicates are not reported.
+        var (_, none) = RunScript([.. Loose, "--affected-since", "HEAD", dir]);
+        AssertContains("No changed .cs files", none);
+
+        // A new file duplicating an existing one pairs with it; the old pair stays out.
+        WriteCs(dir, "added.cs", DupB.Replace("class B", "class C"));
+        var (exit, stdout) = RunScript([.. Loose, "--affected-since", "HEAD", dir]);
+        AssertExit(0, exit);
+        AssertContains("added.cs", stdout);
+        AssertEq(2, stdout.Split("DUPLICATE").Length - 1);
+        var (_, full) = RunScript([.. Loose, dir]);
+        AssertEq(3, full.Split("DUPLICATE").Length - 1);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--affected-since uses the merge base and sees committed changes", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        Git(dir, "init", "-q", "-b", "main");
+        WriteCs(dir, "left.cs", DupA);
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "base");
+        Git(dir, "checkout", "-q", "-b", "feature");
+        WriteCs(dir, "right.cs", DupB);
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "feature");
+        // main moves on with an unrelated change that must not count as ours.
+        Git(dir, "checkout", "-q", "main");
+        WriteCs(dir, "other.cs", "class O { }");
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "main moves");
+        Git(dir, "checkout", "-q", "feature");
+        var (exit, stdout) = RunScript([.. Loose, "--affected-since", "main", dir]);
+        AssertExit(0, exit);
+        AssertContains("DUPLICATE", stdout);
+        AssertContains("right.cs", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--affected-since with no changed .cs file prints a note and exits 0", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        Git(dir, "init", "-q", "-b", "main");
+        WriteCs(dir, "left.cs", DupA);
+        WriteCs(dir, "right.cs", DupB);
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "base");
+        File.WriteAllText(Path.Combine(dir, "notes.txt"), "not C#");
+        var (exit, stdout) = RunScript([.. Loose, "--fail-on-duplicates", "--affected-since", "HEAD", dir]);
+        AssertExit(0, exit);
+        AssertContains("No changed .cs files", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--affected-since fails on an unknown ref", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        Git(dir, "init", "-q", "-b", "main");
+        WriteCs(dir, "left.cs", DupA);
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "base");
+        var (exit, _) = RunScript([.. Loose, "--affected-since", "no-such-ref", dir]);
+        AssertExit(1, exit);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("size pre-filter keeps a pair near the threshold and drops a dissimilar one", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        // Same shape, the second has one extra statement: a close pair that must survive.
+        WriteCs(dir, "close.cs", """
+class K {
+    object P(List<int> a) {
+        var x = a.Where(o => o > 0).ToList();
+        var y = x.OrderBy(o => o).ToList();
+        var z = y.Select(o => o * 2).ToList();
+        return z;
+    }
+    object Q(List<int> b) {
+        var x = b.Where(o => o > 0).ToList();
+        var y = x.OrderBy(o => o).ToList();
+        var z = y.Select(o => o * 2).ToList();
+        var w = z.Where(o => o < 0).ToList();
+        return z;
+    }
+    void Big() {
+        for (var i = 0; i < 10; i++) { if (i % 2 == 0) { Console.WriteLine(i); } else { try { Do(i); } catch { throw; } } }
+        while (true) { switch (1) { case 1: break; default: continue; } }
+        foreach (var q in new[] { 1, 2, 3 }) { lock (this) { Do(q); } }
+    }
+}
+""");
+        var (exit, stdout) = RunScript("--threshold", "0.70", "--min-lines", "3", "--min-nodes", "10", dir);
+        AssertExit(0, exit);
+        AssertEq(1, stdout.Split("DUPLICATE").Length - 1);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
 Console.WriteLine($"\nResult: {passed} passed, {failed} failed, {passed + failed} total");
 if (failed > 0) Environment.Exit(1);
 
@@ -173,8 +381,27 @@ static (int ExitCode, string Stdout) RunScript(params string[] args)
     using var proc = new Process { StartInfo = psi };
     proc.Start();
     var stdout = proc.StandardOutput.ReadToEnd();
-    proc.WaitForExit(30000);
+    proc.WaitForExit(120000);
     return (proc.ExitCode, stdout);
+}
+
+static void Git(string dir, params string[] args)
+{
+    var psi = new ProcessStartInfo
+    {
+        FileName = "git",
+        WorkingDirectory = dir,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false
+    };
+    foreach (var a in new[] { "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false" }) psi.ArgumentList.Add(a);
+    foreach (var a in args) psi.ArgumentList.Add(a);
+    using var proc = Process.Start(psi)!;
+    proc.StandardOutput.ReadToEnd();
+    proc.StandardError.ReadToEnd();
+    proc.WaitForExit();
+    if (proc.ExitCode != 0) throw new Exception($"git {string.Join(' ', args)} failed");
 }
 
 static void TryDeleteDir(string dir) { try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { } }

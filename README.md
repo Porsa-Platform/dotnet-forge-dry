@@ -111,6 +111,12 @@ Options:
 --format F      text or json, default text
 --json          Same as --format json
 --text          Same as --format text
+--exclude GLOB  Leave files matching the glob out of the search (repeatable)
+--affected-since REF
+                Only report pairs with a side in a .cs file changed since the
+                merge base of REF and HEAD (working tree included)
+--fail-on-duplicates
+                Exit 1 when any candidate is reported (default: report only, exit 0)
 --help          Show this help message
 ```
 
@@ -122,7 +128,25 @@ Examples:
 dotnet scripts/dry4cs.cs -- src
 dotnet scripts/dry4cs.cs -- src/Service.cs src/Repository.cs
 dotnet scripts/dry4cs.cs -- --json --threshold 0.9 src
+dotnet scripts/dry4cs.cs -- src --exclude '**/Migrations/**' --exclude '**/obj/**'
+dotnet scripts/dry4cs.cs -- src --affected-since origin/main
+dotnet scripts/dry4cs.cs -- src --affected-since origin/main --fail-on-duplicates
 ```
+
+### Excluding files
+
+`--exclude GLOB` can be given several times. Globs are matched case-insensitively against the path relative to the directory argument (or to the current directory for a file named directly), for example `**/Migrations/**` or `**/*.Tests/**`. Excluded files are left out of the search set entirely, so they are neither parsed nor used as a comparison partner.
+
+### Affected mode
+
+`--affected-since REF` limits the report to what a change touches. The changed `.cs` files are the files that differ between `git merge-base REF HEAD` and the working tree (committed, staged, unstaged and untracked files). The whole search set is still parsed and compared, but only pairs with at least one side in a changed file are reported, so new code duplicating old code is found while untouched pairs stay quiet. When no `.cs` file changed, dry4cs prints a short note and exits 0. An unknown ref or a git failure is a usage error (exit 1).
+
+### Exit codes
+
+- `0`: the run completed, whether or not duplicates were found (report-only, as before).
+- `1`: a usage error (bad option value, unknown git ref), or, with `--fail-on-duplicates`, at least one candidate was reported.
+
+`--fail-on-duplicates` is new; without it the exit code behaves as it did before. Usage errors already exited 1 and still do.
 
 Every file named on the command line participates in the same duplication search. When an argument is a directory, dry4cs recursively includes every `.cs` file under that directory in the same search set. For example, `dotnet scripts/dry4cs.cs -- src test/Service.cs` compares candidates from `test/Service.cs` against candidates from every C# source file under `src`, as well as comparing those files with each other.
 
@@ -172,7 +196,7 @@ The script uses the `#:package` directive to reference `Microsoft.CodeAnalysis.C
 2. **Extract** top-level members: methods, constructors, destructors, operators, conversion operators, property/event accessors, and local functions that have bodies.
 3. **Normalize** each member's syntax tree by replacing identifiers, types, and literals with generic markers while preserving the Roslyn `SyntaxKind` tags.
 4. **Fingerprint** each normalized tree by collecting the string representation of every sub-node into a set.
-5. **Compare** every pair of members using Jaccard similarity over their fingerprint sets.
+5. **Compare** pairs of members using Jaccard similarity over their fingerprint sets. Since `J(A, B) <= min(|A|, |B|) / max(|A|, |B|)`, members are sorted by fingerprint count and a pair is skipped, without computing the intersection, when its size ratio is already below the threshold; this never drops a pair that would score at or above it.
 6. **Report** pairs whose similarity meets or exceeds the threshold, sorted by score descending.
 
 ## Tests
