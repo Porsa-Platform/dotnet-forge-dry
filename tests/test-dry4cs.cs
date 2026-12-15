@@ -292,7 +292,26 @@ Run("--affected-since with no changed .cs file prints a note and exits 0", () =>
     finally { TryDeleteDir(dir); }
 });
 
-Run("--affected-since fails on an unknown ref", () =>
+Run("--affected-since with an unresolvable ref warns on stderr and exits 0", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        Git(dir, "init", "-q", "-b", "main");
+        WriteCs(dir, "left.cs", DupA);
+        WriteCs(dir, "right.cs", DupB);
+        Git(dir, "add", "-A");
+        Git(dir, "commit", "-q", "-m", "base");
+        var (exit, stdout, stderr) = RunScriptFull(null, null, [.. Loose, "--affected-since", "origin/doesnotexist", dir]);
+        AssertExit(0, exit);
+        AssertContains("warning:", stderr);
+        AssertContains("origin/doesnotexist", stderr);
+        AssertEq("", stdout.Trim());
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--affected-since with an unresolvable ref exits 1 under --fail-on-duplicates", () =>
 {
     var dir = PrepDir();
     try
@@ -301,8 +320,22 @@ Run("--affected-since fails on an unknown ref", () =>
         WriteCs(dir, "left.cs", DupA);
         Git(dir, "add", "-A");
         Git(dir, "commit", "-q", "-m", "base");
-        var (exit, _) = RunScript([.. Loose, "--affected-since", "no-such-ref", dir]);
+        var (exit, _, stderr) = RunScriptFull(null, null, [.. Loose, "--fail-on-duplicates", "--affected-since", "no-such-ref", dir]);
         AssertExit(1, exit);
+        AssertContains("warning:", stderr);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--affected-since outside a git repository warns and exits 0", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "left.cs", DupA);
+        var (exit, _, stderr) = RunScriptFull(null, new() { ["GIT_CEILING_DIRECTORIES"] = Path.GetTempPath() }, [.. Loose, "--affected-since", "HEAD", dir]);
+        AssertExit(0, exit);
+        AssertContains("warning:", stderr);
     }
     finally { TryDeleteDir(dir); }
 });
@@ -414,6 +447,212 @@ Run("paths under the current directory are printed relative, others absolute", (
     finally { TryDeleteDir(inside); TryDeleteDir(outside); }
 });
 
+Run("a path that does not exist is an error", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        var missing = Path.Combine(dir, "Prodcut");
+        var (exit, stdout, stderr) = RunScriptFull(null, null, [.. Loose, missing]);
+        AssertExit(1, exit);
+        AssertContains("Path not found", stderr);
+        AssertEq("", stdout.Trim());
+        // One good path does not hide a bad one.
+        var (exit2, _, _) = RunScriptFull(null, null, [.. Loose, dir, missing]);
+        AssertExit(1, exit2);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("without a path the current directory is searched", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(dir, "Src"));
+        WriteCs(Path.Combine(dir, "Src"), "left.cs", DupA);
+        WriteCs(Path.Combine(dir, "Src"), "right.cs", DupB);
+        var (exit, stdout, _) = RunScriptFull(dir, null, Loose);
+        AssertExit(0, exit);
+        AssertContains($"Src{Path.DirectorySeparatorChar}left.cs:", stdout);
+        AssertContains($"Src{Path.DirectorySeparatorChar}right.cs:", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("a file reachable through two arguments is compared once", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "left.cs", DupA);
+        WriteCs(dir, "right.cs", DupB);
+        var (_, stdout) = RunScript([.. Loose, dir, Path.Combine(dir, "left.cs")]);
+        AssertEq(1, stdout.Split("DUPLICATE").Length - 1);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("--threshold and the printed score ignore the current culture", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "close.cs", """
+class K {
+    object P(List<int> a) {
+        var x = a.Where(o => o > 0).ToList();
+        var y = x.OrderBy(o => o).ToList();
+        return y;
+    }
+    object Q(List<int> b) {
+        var x = b.Where(o => o > 0).ToList();
+        var y = x.OrderBy(o => o).ToList();
+        var w = y.Select(o => o * 2).ToList();
+        var v = w.Where(o => o < 0).ToList();
+        return v;
+    }
+}
+""");
+        var french = new Dictionary<string, string>
+        {
+            ["LC_ALL"] = "fr_FR.UTF-8",
+            ["LANG"] = "fr_FR.UTF-8",
+            ["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "0"
+        };
+        var (exit, stdout, stderr) = RunScriptFull(null, french, "--threshold", "0.3", "--min-lines", "3", "--min-nodes", "10", dir);
+        AssertExit(0, exit);
+        AssertContains("DUPLICATE", stdout);
+        var scoreLine = stdout.Split('\n')[0].Trim();
+        AssertEq(true, System.Text.RegularExpressions.Regex.IsMatch(scoreLine, @"^DUPLICATE score=\d\.\d\d$"), $"score printed as '{scoreLine}' ({stderr})");
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("identical property accessors are compared", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "props.cs", "class P {\n    int A {\n        get {\n            var t = f1 + 1;\n            return t;\n        }\n    }\n    int B {\n        get {\n            var u = f2 + 1;\n            return u;\n        }\n    }\n}\n");
+        var (exit, stdout) = RunScript([.. Loose, dir]);
+        AssertExit(0, exit);
+        AssertEq(1, stdout.Split("DUPLICATE").Length - 1);
+        AssertContains("props.cs:3-6", stdout);
+        AssertContains("props.cs:9-12", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("expression-bodied properties and indexers are compared", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "props.cs", "class P {\n    int A => f1 * 2 + 1;\n    int B => f2 * 3 + 4;\n    int this[int i] => i * 2 + 1;\n    int this[long j] => j * 5 + 6;\n}\n");
+        var (_, stdout) = RunScript([.. Loose, dir]);
+        // A and B pair up, and so do the two indexers.
+        AssertEq(2, stdout.Split("DUPLICATE").Length - 1);
+        AssertContains("props.cs:2-2", stdout);
+        AssertContains("props.cs:3-3", stdout);
+        AssertContains("props.cs:4-4", stdout);
+        AssertContains("props.cs:5-5", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("indexer and event accessors are compared", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "acc.cs", "class P {\n    int this[int i] {\n        get { var t = i + 1; return t; }\n        set { f1 = value + i; }\n    }\n    int this[long j] {\n        get { var u = j + 1; return u; }\n        set { f2 = value + j; }\n    }\n    event System.EventHandler E {\n        add { h += value; }\n        remove { h -= value; }\n    }\n    event System.EventHandler F {\n        add { g += value; }\n        remove { g -= value; }\n    }\n}\n");
+        var (_, stdout) = RunScript([.. Loose, dir]);
+        AssertContains("acc.cs:3-3", stdout);
+        AssertContains("acc.cs:7-7", stdout);
+        AssertContains("acc.cs:11-11", stdout);
+        AssertContains("acc.cs:15-15", stdout);
+        AssertContains("acc.cs:12-12", stdout);
+        AssertContains("acc.cs:16-16", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("local functions, nested ones included, are compared", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        // Methods differ in shape (M has an extra statement) so only the local functions pair up.
+        WriteCs(dir, "local.cs", """
+class L {
+    void M(int n) {
+        Console.WriteLine(n);
+        void Outer(int a) {
+            void Inner(int b) {
+                var t = b + 1;
+                Console.WriteLine(t * 2);
+            }
+            Inner(a);
+        }
+        Outer(n);
+    }
+    void N(int n) {
+        void Other(int c) {
+            var t = c + 1;
+            Console.WriteLine(t * 2);
+        }
+        Other(n);
+    }
+}
+""");
+        var (_, stdout) = RunScript([.. Loose, dir]);
+        AssertContains("local.cs:5-8", stdout);
+        AssertContains("local.cs:14-17", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("top-level local functions are compared", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        WriteCs(dir, "top.cs", "System.Console.WriteLine(1);\nint Twice(int x)\n{\n    var y = x * 2;\n    return y;\n}\nint Thrice(int z)\n{\n    var w = z * 2;\n    return w;\n}\n");
+        var (_, stdout) = RunScript([.. Loose, dir]);
+        AssertEq(1, stdout.Split("DUPLICATE").Length - 1);
+        AssertContains("top.cs:2-6", stdout);
+        AssertContains("top.cs:7-11", stdout);
+    }
+    finally { TryDeleteDir(dir); }
+});
+
+Run("a method is not reported against a local function it contains", () =>
+{
+    var dir = PrepDir();
+    try
+    {
+        // The local function is nearly the whole method, so the pair would score high.
+        WriteCs(dir, "inside.cs", """
+class L {
+    void M(int n) {
+        void Local(int a) {
+            var t = a + 1;
+            Console.WriteLine(t * 2);
+            Console.WriteLine(t * 3);
+            Console.WriteLine(t * 4);
+        }
+        Local(n);
+    }
+}
+""");
+        var (exit, stdout) = RunScript("--threshold", "0.5", "--min-lines", "1", "--min-nodes", "1", dir);
+        AssertExit(0, exit);
+        AssertEq("No duplicate candidates found.", stdout.Trim());
+    }
+    finally { TryDeleteDir(dir); }
+});
+
 Console.WriteLine($"\nResult: {passed} passed, {failed} failed, {passed + failed} total");
 if (failed > 0) Environment.Exit(1);
 
@@ -439,6 +678,12 @@ static void WriteCs(string dir, string name, string content)
 
 static (int ExitCode, string Stdout) RunScript(params string[] args)
 {
+    var (exit, stdout, _) = RunScriptFull(null, null, args);
+    return (exit, stdout);
+}
+
+static (int ExitCode, string Stdout, string Stderr) RunScriptFull(string? cwd, Dictionary<string, string>? env, params string[] args)
+{
     var psi = new ProcessStartInfo
     {
         FileName = "dotnet",
@@ -446,15 +691,18 @@ static (int ExitCode, string Stdout) RunScript(params string[] args)
         RedirectStandardError = true,
         UseShellExecute = false
     };
+    if (cwd != null) psi.WorkingDirectory = cwd;
+    foreach (var (k, v) in env ?? []) psi.Environment[k] = v;
     psi.ArgumentList.Add("run");
-    psi.ArgumentList.Add("scripts/dry4cs.cs");
+    psi.ArgumentList.Add(Path.GetFullPath("scripts/dry4cs.cs"));
     psi.ArgumentList.Add("--");
     foreach (var a in args) psi.ArgumentList.Add(a);
     using var proc = new Process { StartInfo = psi };
     proc.Start();
+    var stderrTask = proc.StandardError.ReadToEndAsync();
     var stdout = proc.StandardOutput.ReadToEnd();
     proc.WaitForExit(120000);
-    return (proc.ExitCode, stdout);
+    return (proc.ExitCode, stdout, stderrTask.Result);
 }
 
 static void Git(string dir, params string[] args)

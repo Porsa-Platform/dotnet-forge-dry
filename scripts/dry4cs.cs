@@ -27,6 +27,7 @@
 //   --help          Show this help message
 
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
@@ -59,17 +60,17 @@ for (var i = 0; i < args.Length; i++)
 
         case "--threshold":
             if (++i >= args.Length) { Console.Error.WriteLine("--threshold requires a value"); return 1; }
-            if (!double.TryParse(args[i], out threshold)) { Console.Error.WriteLine($"Invalid threshold: {args[i]}"); return 1; }
+            if (!double.TryParse(args[i], NumberStyles.Float, CultureInfo.InvariantCulture, out threshold)) { Console.Error.WriteLine($"Invalid threshold: {args[i]}"); return 1; }
             break;
 
         case "--min-lines":
             if (++i >= args.Length) { Console.Error.WriteLine("--min-lines requires a value"); return 1; }
-            if (!int.TryParse(args[i], out minLines)) { Console.Error.WriteLine($"Invalid min-lines: {args[i]}"); return 1; }
+            if (!int.TryParse(args[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out minLines)) { Console.Error.WriteLine($"Invalid min-lines: {args[i]}"); return 1; }
             break;
 
         case "--min-nodes":
             if (++i >= args.Length) { Console.Error.WriteLine("--min-nodes requires a value"); return 1; }
-            if (!int.TryParse(args[i], out minNodes)) { Console.Error.WriteLine($"Invalid min-nodes: {args[i]}"); return 1; }
+            if (!int.TryParse(args[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out minNodes)) { Console.Error.WriteLine($"Invalid min-nodes: {args[i]}"); return 1; }
             break;
 
         case "--format":
@@ -107,14 +108,28 @@ for (var i = 0; i < args.Length; i++)
 }
 
 if (paths.Count == 0)
-    paths.Add("src");
+    paths.Add(".");
+
+foreach (var path in paths)
+{
+    if (!File.Exists(path) && !Directory.Exists(path))
+    {
+        Console.Error.WriteLine($"Path not found: {path}");
+        return 1;
+    }
+}
 
 HashSet<string>? changedFiles = null;
 if (affectedSince != null)
 {
     changedFiles = GetChangedFiles(paths, affectedSince);
     if (changedFiles == null)
-        return 1;
+    {
+        // Report-only by default: a missing ref (for example origin/main never fetched) must not
+        // stop a push, so only --fail-on-duplicates turns this into a failure.
+        Console.Error.WriteLine($"warning: could not work out the .cs files changed since '{affectedSince}'; no duplicate check was run.");
+        return failOnDuplicates ? 1 : 0;
+    }
     if (changedFiles.Count == 0)
     {
         Console.WriteLine($"No changed .cs files since {affectedSince}; nothing to compare.");
@@ -175,7 +190,7 @@ static string FormatText(IReadOnlyList<DuplicateCandidate> candidates)
     {
         if (i > 0) sb.AppendLine();
         var c = candidates[i];
-        sb.AppendLine($"DUPLICATE score={c.Score:F2}");
+        sb.AppendLine($"DUPLICATE score={c.Score.ToString("F2", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"  {DisplayPath(c.Left.File)}:{c.Left.StartLine}-{c.Left.EndLine}");
         sb.Append($"  {DisplayPath(c.Right.File)}:{c.Right.StartLine}-{c.Right.EndLine}");
     }
@@ -207,7 +222,7 @@ static List<DuplicateCandidate> FindDuplicates(
     int minLines,
     int minNodes)
 {
-    var files = GetFiles(paths, excludePatterns).ToList();
+    var files = GetFiles(paths, excludePatterns).Distinct(StringComparer.Ordinal).ToList();
     var entries = new List<FormEntry>();
     // Fingerprint strings are interned to ints once, so pair comparison is a sorted-int merge.
     var fingerprintIds = new Dictionary<string, int>();
@@ -240,7 +255,7 @@ static List<DuplicateCandidate> FindDuplicates(
                 continue;
 
             entries.Add(new FormEntry(
-                file, startLine, endLine, nodeCount, normalized, fingerprints
+                file, startLine, endLine, form.Span.Start, form.Span.End, nodeCount, normalized, fingerprints
             ));
         }
     }
@@ -272,9 +287,11 @@ static List<DuplicateCandidate> FindDuplicates(
             // Keep the original discovery order for the reported left/right sides.
             var (left, right) = order[a] < order[b] ? (first, second) : (second, first);
 
+            // Same form seen twice, or a form against one nested inside it (a method and one of
+            // its local functions): not a duplicate.
             if (left.File == right.File
-                && left.StartLine == right.StartLine
-                && left.EndLine == right.EndLine)
+                && (left.SpanStart <= right.SpanStart && right.SpanEnd <= left.SpanEnd
+                    || right.SpanStart <= left.SpanStart && left.SpanEnd <= right.SpanEnd))
                 continue;
 
             var small = first.Fingerprints;
@@ -398,7 +415,10 @@ static (int ExitCode, string Output, string Error) RunGit(string workingDirector
         UseShellExecute = false
     };
     foreach (var a in args) psi.ArgumentList.Add(a);
-    using var proc = Process.Start(psi)!;
+    Process proc;
+    try { proc = Process.Start(psi)!; }
+    catch (System.ComponentModel.Win32Exception ex) { return (-1, "", $"cannot run git: {ex.Message}"); }
+    using var _ = proc;
     // Read both streams while the process runs so a chatty process cannot fill a pipe and hang.
     var errTask = proc.StandardError.ReadToEndAsync();
     var output = proc.StandardOutput.ReadToEnd();
@@ -406,7 +426,10 @@ static (int ExitCode, string Output, string Error) RunGit(string workingDirector
     return (proc.ExitCode, output, errTask.Result);
 }
 
-static bool HasBody(SyntaxNode member) => member switch
+// A form is a member or local function with code to compare: a body, or an expression body.
+// Properties and indexers with an expression body are forms themselves; with an accessor list
+// each accessor (get, set, init, add, remove) is one.
+static bool IsForm(SyntaxNode node) => node switch
 {
     MethodDeclarationSyntax m => m.Body != null || m.ExpressionBody != null,
     ConstructorDeclarationSyntax c => c.Body != null || c.ExpressionBody != null,
@@ -414,38 +437,17 @@ static bool HasBody(SyntaxNode member) => member switch
     OperatorDeclarationSyntax o => o.Body != null || o.ExpressionBody != null,
     ConversionOperatorDeclarationSyntax c => c.Body != null || c.ExpressionBody != null,
     AccessorDeclarationSyntax a => a.Body != null || a.ExpressionBody != null,
+    PropertyDeclarationSyntax p => p.ExpressionBody != null,
+    IndexerDeclarationSyntax i => i.ExpressionBody != null,
     LocalFunctionStatementSyntax l => l.Body != null || l.ExpressionBody != null,
     _ => false
 };
 
+// Every form in the tree, in document order. Local functions are found wherever they sit: in
+// method and accessor bodies (nested ones included), and as top-level statements.
 static IEnumerable<SyntaxNode> ExtractForms(SyntaxTree tree)
 {
-    return ExtractFormsFromNode(tree.GetRoot());
-}
-
-static IEnumerable<SyntaxNode> ExtractFormsFromNode(SyntaxNode node)
-{
-    foreach (var child in node.ChildNodes())
-    {
-        if (child is TypeDeclarationSyntax typeDecl)
-        {
-            foreach (var member in typeDecl.Members)
-                if (HasBody(member))
-                    yield return member;
-
-            foreach (var nested in ExtractFormsFromNode(typeDecl))
-                yield return nested;
-        }
-
-        if (child is LocalFunctionStatementSyntax lf && HasBody(lf))
-            yield return lf;
-
-        if (child is NamespaceDeclarationSyntax or FileScopedNamespaceDeclarationSyntax or CompilationUnitSyntax)
-        {
-            foreach (var nsMember in ExtractFormsFromNode(child))
-                yield return nsMember;
-        }
-    }
+    return tree.GetRoot().DescendantNodes().Where(IsForm);
 }
 
 static NormNode Normalize(SyntaxNode node)
@@ -539,6 +541,8 @@ sealed record FormEntry(
     string File,
     int StartLine,
     int EndLine,
+    int SpanStart,
+    int SpanEnd,
     int NodeCount,
     NormNode Normalized,
     int[] Fingerprints
