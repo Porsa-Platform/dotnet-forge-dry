@@ -4,7 +4,7 @@ dry4cs finds candidate duplicate C# code across files and directories. It report
 
 ## Overview
 
-dry4cs compares methods, constructors, operators, and local functions by first parsing each into a Roslyn syntax tree and converting it into normalized syntax nodes. The normalized form is then walked to collect a set of structural fingerprints, one for the whole member and one for each nested sub-node.
+dry4cs compares methods, constructors, operators, property, indexer and event accessors, expression-bodied properties and indexers, and local functions (nested ones too) by first parsing each into a Roslyn syntax tree and converting it into normalized syntax nodes. The normalized form is then walked to collect a set of structural fingerprints, one for the whole member and one for each nested sub-node.
 
 Similarity is Jaccard similarity over those fingerprint sets:
 
@@ -102,6 +102,8 @@ The Roslyn `SyntaxKind` for each interior node is preserved as the structural ta
 dotnet scripts/dry4cs.cs -- [options] [file-or-directory ...]
 ```
 
+Without a path, the current directory is searched. A path that does not exist is an error (exit 1). Numbers are always read and printed with the invariant culture (`--threshold 0.9`, `score=0.91`), whatever the locale.
+
 Options:
 
 ```
@@ -111,6 +113,12 @@ Options:
 --format F      text or json, default text
 --json          Same as --format json
 --text          Same as --format text
+--exclude GLOB  Leave files matching the glob out of the search (repeatable)
+--affected-since REF
+                Only report pairs with a side in a .cs file changed since the
+                merge base of REF and HEAD (working tree included)
+--fail-on-duplicates
+                Exit 1 when any candidate is reported (default: report only, exit 0)
 --help          Show this help message
 ```
 
@@ -122,7 +130,27 @@ Examples:
 dotnet scripts/dry4cs.cs -- src
 dotnet scripts/dry4cs.cs -- src/Service.cs src/Repository.cs
 dotnet scripts/dry4cs.cs -- --json --threshold 0.9 src
+dotnet scripts/dry4cs.cs -- src --exclude '**/Migrations/**' --exclude '**/obj/**'
+dotnet scripts/dry4cs.cs -- src --affected-since origin/main
+dotnet scripts/dry4cs.cs -- src --affected-since origin/main --fail-on-duplicates
 ```
+
+Paths in the report (text and JSON) are relative to the current directory when the file is under it, and absolute otherwise.
+
+### Excluding files
+
+`--exclude GLOB` can be given several times. Globs are matched case-insensitively against the path relative to the directory argument (or to the current directory for a file named directly), for example `**/Migrations/**` or `**/*.Tests/**`. Excluded files are left out of the search set entirely, so they are neither parsed nor used as a comparison partner.
+
+### Affected mode
+
+`--affected-since REF` limits the report to what a change touches. The changed `.cs` files are the files that differ between `git merge-base REF HEAD` and the working tree (committed, staged, unstaged and untracked files). The whole search set is still parsed and compared, but only pairs with at least one side in a changed file are reported, so new code duplicating old code is found while untouched pairs stay quiet. When no `.cs` file changed, dry4cs prints a short note and exits 0. When git cannot work out the changed files (unknown ref, for example `origin/main` never fetched, no git repository, git not installed), dry4cs prints a warning on stderr, runs no check and exits 0, so a report-only hook never blocks a push; with `--fail-on-duplicates` it exits 1 instead.
+
+### Exit codes
+
+- `0`: the run completed, whether or not duplicates were found (report-only), or `--affected-since` could not be resolved (warning on stderr).
+- `1`: a usage error (bad option value, a path that does not exist), or, with `--fail-on-duplicates`, at least one candidate was reported or `--affected-since` could not be resolved.
+
+`--fail-on-duplicates` is new; without it the exit code behaves as it did before. Usage errors already exited 1 and still do.
 
 Every file named on the command line participates in the same duplication search. When an argument is a directory, dry4cs recursively includes every `.cs` file under that directory in the same search set. For example, `dotnet scripts/dry4cs.cs -- src test/Service.cs` compares candidates from `test/Service.cs` against candidates from every C# source file under `src`, as well as comparing those files with each other.
 
@@ -169,10 +197,10 @@ The script uses the `#:package` directive to reference `Microsoft.CodeAnalysis.C
 ## How it works
 
 1. **Parse** each `.cs` file with the Roslyn C# parser into a syntax tree.
-2. **Extract** top-level members: methods, constructors, destructors, operators, conversion operators, property/event accessors, and local functions that have bodies.
+2. **Extract** every form with code to compare: methods, constructors, destructors, operators, conversion operators, property/indexer/event accessors, expression-bodied properties and indexers, and local functions (nested and top-level ones included) that have bodies. A form is never reported against one nested inside it, such as a method and one of its local functions.
 3. **Normalize** each member's syntax tree by replacing identifiers, types, and literals with generic markers while preserving the Roslyn `SyntaxKind` tags.
 4. **Fingerprint** each normalized tree by collecting the string representation of every sub-node into a set.
-5. **Compare** every pair of members using Jaccard similarity over their fingerprint sets.
+5. **Compare** pairs of members using Jaccard similarity over their fingerprint sets. Since `J(A, B) <= min(|A|, |B|) / max(|A|, |B|)`, members are sorted by fingerprint count and a pair is skipped, without computing the intersection, when its size ratio is already below the threshold; this never drops a pair that would score at or above it.
 6. **Report** pairs whose similarity meets or exceeds the threshold, sorted by score descending.
 
 ## Tests

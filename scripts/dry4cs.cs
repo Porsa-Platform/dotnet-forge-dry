@@ -3,6 +3,7 @@
 #:property TargetFramework=net10.0
 #:property PublishAot=false
 #:package Microsoft.CodeAnalysis.CSharp@4.12.0
+#:package Microsoft.Extensions.FileSystemGlobbing@9.0.0
 
 // dry4cs — finds candidate duplicate C# code across files and directories
 // using structural similarity analysis (Jaccard over normalized syntax trees).
@@ -17,13 +18,22 @@
 //   --format F      text or json, default text
 //   --json          Same as --format json
 //   --text          Same as --format text
+//   --exclude GLOB  Leave files matching the glob out of the search (repeatable)
+//   --affected-since REF
+//                   Only report pairs with a side in a .cs file changed since the
+//                   merge base of REF and HEAD (working tree included)
+//   --fail-on-duplicates
+//                   Exit 1 when any candidate is reported (default: report only, exit 0)
 //   --help          Show this help message
 
+using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.Extensions.FileSystemGlobbing;
 
 const double DefaultThreshold = 0.82;
 const int DefaultMinLines = 4;
@@ -35,6 +45,9 @@ var threshold = DefaultThreshold;
 var minLines = DefaultMinLines;
 var minNodes = DefaultMinNodes;
 var format = DefaultFormat;
+var excludePatterns = new List<string>();
+var affectedSince = (string?)null;
+var failOnDuplicates = false;
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -47,23 +60,37 @@ for (var i = 0; i < args.Length; i++)
 
         case "--threshold":
             if (++i >= args.Length) { Console.Error.WriteLine("--threshold requires a value"); return 1; }
-            if (!double.TryParse(args[i], out threshold)) { Console.Error.WriteLine($"Invalid threshold: {args[i]}"); return 1; }
+            if (!double.TryParse(args[i], NumberStyles.Float, CultureInfo.InvariantCulture, out threshold)) { Console.Error.WriteLine($"Invalid threshold: {args[i]}"); return 1; }
             break;
 
         case "--min-lines":
             if (++i >= args.Length) { Console.Error.WriteLine("--min-lines requires a value"); return 1; }
-            if (!int.TryParse(args[i], out minLines)) { Console.Error.WriteLine($"Invalid min-lines: {args[i]}"); return 1; }
+            if (!int.TryParse(args[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out minLines)) { Console.Error.WriteLine($"Invalid min-lines: {args[i]}"); return 1; }
             break;
 
         case "--min-nodes":
             if (++i >= args.Length) { Console.Error.WriteLine("--min-nodes requires a value"); return 1; }
-            if (!int.TryParse(args[i], out minNodes)) { Console.Error.WriteLine($"Invalid min-nodes: {args[i]}"); return 1; }
+            if (!int.TryParse(args[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out minNodes)) { Console.Error.WriteLine($"Invalid min-nodes: {args[i]}"); return 1; }
             break;
 
         case "--format":
             if (++i >= args.Length) { Console.Error.WriteLine("--format requires a value"); return 1; }
             format = args[i].ToLowerInvariant();
             if (format is not ("text" or "json")) { Console.Error.WriteLine($"Unknown format: {format}"); return 1; }
+            break;
+
+        case "--exclude":
+            if (++i >= args.Length) { Console.Error.WriteLine("--exclude requires a glob pattern"); return 1; }
+            excludePatterns.Add(args[i]);
+            break;
+
+        case "--affected-since":
+            if (++i >= args.Length) { Console.Error.WriteLine("--affected-since requires a git ref"); return 1; }
+            affectedSince = args[i];
+            break;
+
+        case "--fail-on-duplicates":
+            failOnDuplicates = true;
             break;
 
         case "--json":
@@ -81,11 +108,38 @@ for (var i = 0; i < args.Length; i++)
 }
 
 if (paths.Count == 0)
-    paths.Add("src");
+    paths.Add(".");
 
-var candidates = FindDuplicates(paths, threshold, minLines, minNodes);
+foreach (var path in paths)
+{
+    if (!File.Exists(path) && !Directory.Exists(path))
+    {
+        Console.Error.WriteLine($"Path not found: {path}");
+        return 1;
+    }
+}
+
+HashSet<string>? changedFiles = null;
+if (affectedSince != null)
+{
+    changedFiles = GetChangedFiles(paths, affectedSince);
+    if (changedFiles == null)
+    {
+        // Report-only by default: a missing ref (for example origin/main never fetched) must not
+        // stop a push, so only --fail-on-duplicates turns this into a failure.
+        Console.Error.WriteLine($"warning: could not work out the .cs files changed since '{affectedSince}'; no duplicate check was run.");
+        return failOnDuplicates ? 1 : 0;
+    }
+    if (changedFiles.Count == 0)
+    {
+        Console.WriteLine($"No changed .cs files since {affectedSince}; nothing to compare.");
+        return 0;
+    }
+}
+
+var candidates = FindDuplicates(paths, excludePatterns, changedFiles, threshold, minLines, minNodes);
 Console.WriteLine(FormatOutput(candidates, format));
-return 0;
+return failOnDuplicates && candidates.Count > 0 ? 1 : 0;
 
 // ---- helpers (top-level) ------------------------------------------------
 
@@ -99,6 +153,12 @@ Options:
   --format F      text or json, default text
   --json          Same as --format json
   --text          Same as --format text
+  --exclude GLOB  Leave files matching the glob out of the search (repeatable)
+  --affected-since REF
+                  Only report pairs with a side in a .cs file changed since the
+                  merge base of REF and HEAD (working tree included)
+  --fail-on-duplicates
+                  Exit 1 when any candidate is reported (default: report only, exit 0)
   --help          Show this help message
 """;
 
@@ -111,6 +171,15 @@ static string FormatOutput(IReadOnlyList<DuplicateCandidate> candidates, string 
     };
 }
 
+// Paths under the current directory are printed relative to it, others stay absolute.
+static string DisplayPath(string fullPath)
+{
+    var relative = Path.GetRelativePath(Directory.GetCurrentDirectory(), fullPath);
+    return relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar) || Path.IsPathRooted(relative)
+        ? fullPath
+        : relative;
+}
+
 static string FormatText(IReadOnlyList<DuplicateCandidate> candidates)
 {
     if (candidates.Count == 0)
@@ -121,9 +190,9 @@ static string FormatText(IReadOnlyList<DuplicateCandidate> candidates)
     {
         if (i > 0) sb.AppendLine();
         var c = candidates[i];
-        sb.AppendLine($"DUPLICATE score={c.Score:F2}");
-        sb.AppendLine($"  {c.Left.File}:{c.Left.StartLine}-{c.Left.EndLine}");
-        sb.Append($"  {c.Right.File}:{c.Right.StartLine}-{c.Right.EndLine}");
+        sb.AppendLine($"DUPLICATE score={c.Score.ToString("F2", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"  {DisplayPath(c.Left.File)}:{c.Left.StartLine}-{c.Left.EndLine}");
+        sb.Append($"  {DisplayPath(c.Right.File)}:{c.Right.StartLine}-{c.Right.EndLine}");
     }
     return sb.ToString();
 }
@@ -135,8 +204,8 @@ static string FormatJson(IReadOnlyList<DuplicateCandidate> candidates)
         candidates = candidates.Select(c => new
         {
             score = c.Score,
-            left = new { file = c.Left.File, start_line = c.Left.StartLine, end_line = c.Left.EndLine },
-            right = new { file = c.Right.File, start_line = c.Right.StartLine, end_line = c.Right.EndLine },
+            left = new { file = DisplayPath(c.Left.File), start_line = c.Left.StartLine, end_line = c.Left.EndLine },
+            right = new { file = DisplayPath(c.Right.File), start_line = c.Right.StartLine, end_line = c.Right.EndLine },
             left_nodes = c.LeftNodes,
             right_nodes = c.RightNodes
         }).ToList()
@@ -147,12 +216,16 @@ static string FormatJson(IReadOnlyList<DuplicateCandidate> candidates)
 
 static List<DuplicateCandidate> FindDuplicates(
     IReadOnlyList<string> paths,
+    IReadOnlyList<string> excludePatterns,
+    HashSet<string>? changedFiles,
     double threshold,
     int minLines,
     int minNodes)
 {
-    var files = GetFiles(paths).ToList();
+    var files = GetFiles(paths, excludePatterns).Distinct(StringComparer.Ordinal).ToList();
     var entries = new List<FormEntry>();
+    // Fingerprint strings are interned to ints once, so pair comparison is a sorted-int merge.
+    var fingerprintIds = new Dictionary<string, int>();
 
     foreach (var file in files)
     {
@@ -163,7 +236,15 @@ static List<DuplicateCandidate> FindDuplicates(
         {
             var normalized = Normalize(form);
             var nodeCount = CountNodes(normalized);
-            var fingerprints = ComputeFingerprints(normalized);
+            var fingerprints = ComputeFingerprints(normalized)
+                .Select(f =>
+                {
+                    if (!fingerprintIds.TryGetValue(f, out var id))
+                        fingerprintIds[f] = id = fingerprintIds.Count;
+                    return id;
+                })
+                .Order()
+                .ToArray();
             var startLine = form.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
             var endLine = form.GetLocation().GetLineSpan().EndLinePosition.Line + 1;
 
@@ -174,27 +255,55 @@ static List<DuplicateCandidate> FindDuplicates(
                 continue;
 
             entries.Add(new FormEntry(
-                file, startLine, endLine, nodeCount, normalized, fingerprints
+                file, startLine, endLine, form.Span.Start, form.Span.End, nodeCount, normalized, fingerprints
             ));
         }
     }
 
     var candidates = new List<DuplicateCandidate>();
 
-    for (var i = 0; i < entries.Count; i++)
-    {
-        for (var j = i + 1; j < entries.Count; j++)
-        {
-            var left = entries[i];
-            var right = entries[j];
+    // Jaccard(A, B) <= min(|A|, |B|) / max(|A|, |B|), so with entries sorted by fingerprint
+    // count, a pair whose smaller set is below threshold * larger set can never reach the
+    // threshold, and neither can any later (larger) partner: stop scanning at that point.
+    var order = Enumerable.Range(0, entries.Count)
+        .OrderBy(k => entries[k].Fingerprints.Length)
+        .ToArray();
 
-            if (left.File == right.File
-                && left.StartLine == right.StartLine
-                && left.EndLine == right.EndLine)
+    for (var a = 0; a < order.Length; a++)
+    {
+        for (var b = a + 1; b < order.Length; b++)
+        {
+            var first = entries[order[a]];
+            var second = entries[order[b]];
+
+            if (first.Fingerprints.Length < threshold * second.Fingerprints.Length - 1e-9)
+                break;
+
+            if (changedFiles != null
+                && !changedFiles.Contains(first.File)
+                && !changedFiles.Contains(second.File))
                 continue;
 
-            var intersection = left.Fingerprints.Intersect(right.Fingerprints).Count();
-            var union = left.Fingerprints.Union(right.Fingerprints).Count();
+            // Keep the original discovery order for the reported left/right sides.
+            var (left, right) = order[a] < order[b] ? (first, second) : (second, first);
+
+            // Same form seen twice, or a form against one nested inside it (a method and one of
+            // its local functions): not a duplicate.
+            if (left.File == right.File
+                && (left.SpanStart <= right.SpanStart && right.SpanEnd <= left.SpanEnd
+                    || right.SpanStart <= left.SpanStart && left.SpanEnd <= right.SpanEnd))
+                continue;
+
+            var small = first.Fingerprints;
+            var large = second.Fingerprints;
+            var intersection = 0;
+            for (int x = 0, y = 0; x < small.Length && y < large.Length;)
+            {
+                if (small[x] == large[y]) { intersection++; x++; y++; }
+                else if (small[x] < large[y]) x++;
+                else y++;
+            }
+            var union = small.Length + large.Length - intersection;
             var score = union == 0 ? 0.0 : (double)intersection / union;
 
             if (score >= threshold)
@@ -226,22 +335,101 @@ static List<DuplicateCandidate> FindDuplicates(
     return candidates;
 }
 
-static IEnumerable<string> GetFiles(IReadOnlyList<string> paths)
+// Exclude globs are matched against the path relative to the given directory, or to the
+// current directory for a file given by name.
+static IEnumerable<string> GetFiles(IReadOnlyList<string> paths, IReadOnlyList<string> excludePatterns)
 {
     foreach (var path in paths)
     {
         if (File.Exists(path) && path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
-            yield return Path.GetFullPath(path);
+        {
+            var excluded = new Matcher(StringComparison.OrdinalIgnoreCase);
+            excluded.AddIncludePatterns(excludePatterns);
+            if (!excluded.Match(Directory.GetCurrentDirectory(), Path.GetFullPath(path)).HasMatches)
+                yield return Path.GetFullPath(path);
+        }
         else if (Directory.Exists(path))
         {
-            foreach (var file in Directory.EnumerateFiles(
-                path, "*.cs", SearchOption.AllDirectories))
+            var matcher = new Matcher(StringComparison.OrdinalIgnoreCase);
+            matcher.AddInclude("**/*.cs");
+            matcher.AddExcludePatterns(excludePatterns);
+            foreach (var file in matcher.GetResultsInFullPath(path).OrderBy(f => f, StringComparer.Ordinal))
                 yield return Path.GetFullPath(file);
         }
     }
 }
 
-static bool HasBody(SyntaxNode member) => member switch
+// .cs files changed between the merge base of gitRef and HEAD and the working tree
+// (committed, staged, unstaged and untracked), as full paths. Null when git fails.
+static HashSet<string>? GetChangedFiles(IReadOnlyList<string> paths, string gitRef)
+{
+    var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var dirs = paths
+        .Select(p => Path.GetFullPath(Directory.Exists(p) ? p : Path.GetDirectoryName(Path.GetFullPath(p)) ?? "."))
+        .Distinct(StringComparer.OrdinalIgnoreCase);
+
+    foreach (var dir in dirs)
+    {
+        var (mbExit, mbOut, mbErr) = RunGit(dir, "merge-base", gitRef, "HEAD");
+        if (mbExit != 0)
+        {
+            Console.Error.WriteLine($"git merge-base '{gitRef}' HEAD failed: {mbErr.Trim()}");
+            return null;
+        }
+
+        // --relative keeps paths relative to dir, which avoids comparing a symlinked temp path
+        // with the real path git reports for the repository root.
+        var (diffExit, diffOut, diffErr) = RunGit(dir, "-c", "core.quotepath=false", "diff", "--name-only", "--relative", "--no-ext-diff", mbOut.Trim());
+        if (diffExit != 0)
+        {
+            Console.Error.WriteLine($"git diff against '{gitRef}' failed: {diffErr.Trim()}");
+            return null;
+        }
+
+        var (lsExit, lsOut, lsErr) = RunGit(dir, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard");
+        if (lsExit != 0)
+        {
+            Console.Error.WriteLine($"git ls-files failed: {lsErr.Trim()}");
+            return null;
+        }
+
+        foreach (var line in (diffOut + "\n" + lsOut).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var name = line.Trim();
+            if (name.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                result.Add(Path.GetFullPath(Path.Combine(dir, name)));
+        }
+    }
+
+    return result;
+}
+
+static (int ExitCode, string Output, string Error) RunGit(string workingDirectory, params string[] args)
+{
+    var psi = new ProcessStartInfo
+    {
+        FileName = "git",
+        WorkingDirectory = workingDirectory,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false
+    };
+    foreach (var a in args) psi.ArgumentList.Add(a);
+    Process proc;
+    try { proc = Process.Start(psi)!; }
+    catch (System.ComponentModel.Win32Exception ex) { return (-1, "", $"cannot run git: {ex.Message}"); }
+    using var _ = proc;
+    // Read both streams while the process runs so a chatty process cannot fill a pipe and hang.
+    var errTask = proc.StandardError.ReadToEndAsync();
+    var output = proc.StandardOutput.ReadToEnd();
+    proc.WaitForExit();
+    return (proc.ExitCode, output, errTask.Result);
+}
+
+// A form is a member or local function with code to compare: a body, or an expression body.
+// Properties and indexers with an expression body are forms themselves; with an accessor list
+// each accessor (get, set, init, add, remove) is one.
+static bool IsForm(SyntaxNode node) => node switch
 {
     MethodDeclarationSyntax m => m.Body != null || m.ExpressionBody != null,
     ConstructorDeclarationSyntax c => c.Body != null || c.ExpressionBody != null,
@@ -249,38 +437,17 @@ static bool HasBody(SyntaxNode member) => member switch
     OperatorDeclarationSyntax o => o.Body != null || o.ExpressionBody != null,
     ConversionOperatorDeclarationSyntax c => c.Body != null || c.ExpressionBody != null,
     AccessorDeclarationSyntax a => a.Body != null || a.ExpressionBody != null,
+    PropertyDeclarationSyntax p => p.ExpressionBody != null,
+    IndexerDeclarationSyntax i => i.ExpressionBody != null,
     LocalFunctionStatementSyntax l => l.Body != null || l.ExpressionBody != null,
     _ => false
 };
 
+// Every form in the tree, in document order. Local functions are found wherever they sit: in
+// method and accessor bodies (nested ones included), and as top-level statements.
 static IEnumerable<SyntaxNode> ExtractForms(SyntaxTree tree)
 {
-    return ExtractFormsFromNode(tree.GetRoot());
-}
-
-static IEnumerable<SyntaxNode> ExtractFormsFromNode(SyntaxNode node)
-{
-    foreach (var child in node.ChildNodes())
-    {
-        if (child is TypeDeclarationSyntax typeDecl)
-        {
-            foreach (var member in typeDecl.Members)
-                if (HasBody(member))
-                    yield return member;
-
-            foreach (var nested in ExtractFormsFromNode(typeDecl))
-                yield return nested;
-        }
-
-        if (child is LocalFunctionStatementSyntax lf && HasBody(lf))
-            yield return lf;
-
-        if (child is NamespaceDeclarationSyntax or FileScopedNamespaceDeclarationSyntax or CompilationUnitSyntax)
-        {
-            foreach (var nsMember in ExtractFormsFromNode(child))
-                yield return nsMember;
-        }
-    }
+    return tree.GetRoot().DescendantNodes().Where(IsForm);
 }
 
 static NormNode Normalize(SyntaxNode node)
@@ -374,9 +541,11 @@ sealed record FormEntry(
     string File,
     int StartLine,
     int EndLine,
+    int SpanStart,
+    int SpanEnd,
     int NodeCount,
     NormNode Normalized,
-    HashSet<string> Fingerprints
+    int[] Fingerprints
 );
 
 sealed record Location(string File, int StartLine, int EndLine);
